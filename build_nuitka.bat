@@ -1,0 +1,2 @@
+@echo off
+python -m nuitka --mingw64=mingw64 --windows-disable-console --windows-icon-from-ico=logo-clear.ico --include-package-data=icons --include-package-data=utils --output-dir=dist_nuitka --output-filename=snaptext_license.exe license_generator_gui.py 

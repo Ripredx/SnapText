@@ -1,0 +1,19 @@
+﻿
+# SnapText
+__pycache__/
+.venv/
+.env
+*.log
+*.pyc
+build/
+dist/
+dist_obf/
+*.spec
+*.toc
+*.pkg
+*.pyz
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+

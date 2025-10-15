@@ -1,0 +1,597 @@
+import customtkinter as ctk
+import tkinter as tk
+from tkinter import filedialog, messagebox
+from PIL import Image, ImageTk, ImageEnhance, ImageFilter, ImageOps
+import pytesseract
+import os
+import sys
+import logging
+from datetime import datetime
+from customtkinter import CTkImage
+import threading
+import keyboard
+import tempfile
+import time
+import traceback
+import shutil
+import pyperclip
+import pyautogui
+import json
+
+# Tesseract yolunu bul
+def find_tesseract():
+    possible_paths = [
+        r'C:\Program Files\Tesseract-OCR\tesseract.exe',
+        r'C:\Program Files (x86)\Tesseract-OCR\tesseract.exe',
+        r'C:\Tesseract-OCR\tesseract.exe',
+        os.path.join(os.path.dirname(sys.executable), 'Tesseract-OCR', 'tesseract.exe'),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Tesseract-OCR', 'tesseract.exe')
+    ]
+    
+    for path in possible_paths:
+        if os.path.exists(path):
+            return path
+    return None
+
+# Tesseract yolunu ayarla
+tesseract_path = find_tesseract()
+if tesseract_path:
+    pytesseract.pytesseract.tesseract_cmd = tesseract_path
+else:
+    messagebox.showerror("Hata", "Tesseract OCR bulunamadı! Lütfen Tesseract'ı kurun ve PATH'e ekleyin.")
+    sys.exit(1)
+
+# AppData yolunu ayarla
+APPDATA_DIR = os.path.join(os.getenv('APPDATA'), 'SnapText')
+os.makedirs(APPDATA_DIR, exist_ok=True)
+LOG_PATH = os.path.join(APPDATA_DIR, 'errorlog.txt')
+SETTINGS_PATH = os.path.join(APPDATA_DIR, 'settings.json')
+
+# Log dosyası ayarı (her hata için ayrı dosya, detaylı traceback)
+def log_error(e, func_name=None):
+    now = datetime.now().strftime('%Y%m%d_%H%M%S')
+    log_file = os.path.join(APPDATA_DIR, f'errorlog_{now}.txt')
+    with open(log_file, 'w', encoding='utf-8') as f:
+        f.write(f"Zaman: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        if func_name:
+            f.write(f"Fonksiyon: {func_name}\n")
+        f.write(f"Hata Tipi: {type(e).__name__}\n")
+        f.write(f"Hata Mesajı: {str(e)}\n")
+        f.write("Traceback:\n")
+        f.write(traceback.format_exc())
+
+# Tema ayarları
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
+
+# PSM ve OEM açıklamaları
+PSM_OPTIONS = {
+    "3": "Otomatik sayfa segmentasyonu, OSD yok",
+    "4": "Tek sütunlu değişken boyutlu metin",
+    "6": "Tek düzgün blok metin",
+    "7": "Tek satır metin",
+    "8": "Tek kelime",
+    "11": "Sparse metin. OSD ile",
+    "12": "Sparse metin, OSD yok"
+}
+OEM_OPTIONS = {
+    "0": "Sadece klasik (legacy) motor",
+    "1": "Sadece LSTM (yeni) motor",
+    "2": "Legacy + LSTM motorları",
+    "3": "Varsayılan (mevcut olana göre)"
+}
+LANG_OPTIONS = [
+    ("tur", "Türkçe"),
+    ("eng", "İngilizce"),
+    ("osd", "OSD (Yön Algılama)")
+]
+
+TURQUOISE = '#08e8de'
+
+# Siyah ikonları otomatik olarak beyaza çeviren fonksiyon
+def make_icon_white(img):
+    img = img.convert("RGBA")
+    datas = img.getdata()
+    newData = []
+    for item in datas:
+        # Siyahı beyaza çevir
+        if item[0] < 50 and item[1] < 50 and item[2] < 50 and item[3] > 0:
+            newData.append((255, 255, 255, item[3]))
+        else:
+            newData.append(item)
+    img.putdata(newData)
+    return img
+
+# PyInstaller ile paketlenmiş dosyalar için dosya yolu bulucu
+def resource_path(relative_path):
+    """PyInstaller ile paketlenmiş dosyalar için doğru yolu bulur."""
+    try:
+        base_path = sys._MEIPASS
+    except Exception:
+        base_path = os.path.abspath(".")
+    return os.path.join(base_path, relative_path)
+
+class OverlaySelector:
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.attributes('-fullscreen', True, '-alpha', 0.3)
+        self.root.attributes('-topmost', True)
+        self.root.configure(bg='black')
+        self.start_x = self.start_y = self.end_x = self.end_y = None
+        self.rect = None
+        self.canvas = tk.Canvas(self.root, highlightthickness=0, bg='black')
+        self.canvas.pack(fill='both', expand=True)
+        self.canvas.bind('<Button-1>', self.on_mouse_down)
+        self.canvas.bind('<B1-Motion>', self.on_mouse_move)
+        self.canvas.bind('<ButtonRelease-1>', self.on_mouse_up)
+        self.root.bind('<Escape>', lambda e: self.root.quit())
+        self.selection_done = threading.Event()
+        self.selected_region = None
+
+    def on_mouse_down(self, event):
+        self.start_x, self.start_y = event.x, event.y
+        self.end_x, self.end_y = event.x, event.y
+        if self.rect:
+            self.canvas.delete(self.rect)
+        self.rect = self.canvas.create_rectangle(
+            self.start_x, self.start_y, self.end_x, self.end_y,
+            outline=TURQUOISE, width=3)
+
+    def on_mouse_move(self, event):
+        self.end_x, self.end_y = event.x, event.y
+        if self.rect:
+            self.canvas.delete(self.rect)
+        self.rect = self.canvas.create_rectangle(
+            self.start_x, self.start_y, self.end_x, self.end_y,
+            outline=TURQUOISE, width=3)
+
+    def on_mouse_up(self, event):
+        self.end_x, self.end_y = event.x, event.y
+        self.selected_region = (
+            min(self.start_x, self.end_x),
+            min(self.start_y, self.end_y),
+            abs(self.end_x - self.start_x),
+            abs(self.end_y - self.start_y)
+        )
+        self.root.after(50, self.finish_selection)
+
+    def finish_selection(self):
+        self.root.destroy()
+        self.selection_done.set()
+
+    def get_selection(self):
+        self.root.mainloop()
+        self.selection_done.wait()
+        return self.selected_region
+
+class SnapTextApp:
+    def __init__(self):
+        self.root = ctk.CTk()
+        self.root.title("SnapText")
+        self.root.geometry("1200x800")
+        self.root.minsize(900, 650)
+        self.root.grid_rowconfigure(0, weight=1)
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.resizable(False, False)
+        # Pencereyi ekranın ortasına al
+        self.root.update_idletasks()
+        w = self.root.winfo_width()
+        h = self.root.winfo_height()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = (sw - w) // 2
+        y = (sh - h) // 2
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        # Pencere ikonunu ayarla (PyInstaller ile uyumlu)
+        try:
+            self.root.iconbitmap(resource_path("logo-clear.ico"))
+        except Exception:
+            pass
+
+        self.active_section = tk.StringVar(value="Kullanım")
+        # icons klasöründen ikonları tekrar yükle
+        try:
+            usage_icon = make_icon_white(Image.open(resource_path("icons/home.png")))
+            settings_icon = make_icon_white(Image.open(resource_path("icons/settings.png")))
+            help_icon = make_icon_white(Image.open(resource_path("icons/help.png")))
+            self.usage_icon = CTkImage(light_image=usage_icon, size=(56, 56))
+            self.settings_icon = CTkImage(light_image=settings_icon, size=(56, 56))
+            self.help_icon = CTkImage(light_image=help_icon, size=(56, 56))
+        except Exception as e:
+            log_error(e, "icon_loading")
+            self.usage_icon = None
+            self.settings_icon = None
+            self.help_icon = None
+
+        # Sidebar'ı grid ile yerleştir
+        self.sidebar = ctk.CTkFrame(self.root, width=180, corner_radius=8, fg_color=("#21292b", "#1a2224"))
+        self.sidebar.grid(row=0, column=0, sticky="nsw")
+        self.sidebar.grid_rowconfigure(0, minsize=40)  # üst boşluk
+        self.sidebar.grid_rowconfigure(1, minsize=1)
+        self.sidebar.grid_rowconfigure(2, weight=1)   # ikonlar ortada
+        self.sidebar.grid_rowconfigure(3, minsize=1)
+        self.sidebar.grid_rowconfigure(4, minsize=80) # yardım butonu için alt boşluk
+
+        # Logo ve çizgi
+        self.logo_label = ctk.CTkLabel(self.sidebar, text="SnapText", font=("Segoe UI", 26, "bold"), text_color="#08e8de")
+        self.logo_label.grid(row=0, column=0, pady=(20, 0), padx=0, sticky="n")
+        self.logo_underline = ctk.CTkFrame(self.sidebar, height=2, fg_color="#08e8de")
+        self.logo_underline.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 10))
+
+        # İkonlar ortada
+        icon_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        icon_frame.grid(row=2, column=0, sticky="nsew")
+        icon_frame.grid_rowconfigure((0,1,2), weight=1)
+        icon_frame.grid_columnconfigure(0, weight=1)
+        self.usage_btn = ctk.CTkButton(
+            icon_frame, text="", command=self.show_usage, fg_color="transparent", hover_color="#08e8de",
+            image=self.usage_icon if self.usage_icon else None, width=64, height=64, border_width=2, border_color="#08e8de", corner_radius=12)
+        self.usage_btn.grid(row=0, column=0, pady=(30, 10), padx=24)
+        self.settings_btn = ctk.CTkButton(
+            icon_frame, text="", command=self.show_settings, fg_color="transparent", hover_color="#08e8de",
+            image=self.settings_icon if self.settings_icon else None, width=40, height=40, border_width=2, border_color="#08e8de", corner_radius=10)
+        self.settings_btn.grid(row=1, column=0, pady=10, padx=24)
+        self.help_btn = ctk.CTkButton(
+            self.sidebar, text="", command=self.show_help_tab, fg_color="transparent", hover_color="#08e8de",
+            image=self.help_icon if self.help_icon else None, width=64, height=64, border_width=2, border_color="#08e8de", corner_radius=12)
+        self.help_btn.grid(row=4, column=0, pady=(0, 24), padx=24, sticky="s")
+
+        self.update_sidebar_buttons()
+
+        # Ana içerik alanı (sidebar'ın sağında, büyüyebilir)
+        self.main_container = ctk.CTkFrame(self.root, corner_radius=16, fg_color=("#23282b", "#23282b"))
+        self.main_container.grid(row=0, column=1, sticky="nsew", padx=(0,0), pady=0)
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+        self.main_container.grid_rowconfigure(0, weight=1)
+        self.main_container.grid_columnconfigure(0, weight=1)
+
+        # İçerik alanı
+        self.content_frame = ctk.CTkFrame(self.main_container, corner_radius=16)
+        self.content_frame.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        self.content_frame.grid_rowconfigure(0, weight=1)
+        self.content_frame.grid_columnconfigure(0, weight=1)
+
+        # Kullanım sekmesi
+        self.usage_frame = ctk.CTkFrame(self.content_frame, corner_radius=16)
+        self.usage_frame.grid(row=0, column=0, sticky="nsew")
+        self.usage_frame.grid_rowconfigure(0, weight=1)
+        self.usage_frame.grid_columnconfigure(0, weight=1)
+
+        self.usage_inner_frame = ctk.CTkFrame(self.usage_frame, corner_radius=0, fg_color="transparent")
+        self.usage_inner_frame.grid(row=0, column=0, sticky="nsew", padx=24, pady=24)
+        self.usage_inner_frame.grid_rowconfigure(0, weight=1)
+        self.usage_inner_frame.grid_columnconfigure(0, weight=1)
+        self.usage_inner_frame.grid_columnconfigure(1, weight=2)
+
+        # Sol: Görsel önizleme
+        self.left_frame = ctk.CTkFrame(self.usage_inner_frame, corner_radius=12, fg_color=("#e0f7fa", "#263238"), border_width=2, border_color="#00bcd4")
+        self.left_frame.grid(row=0, column=0, sticky="nsew", padx=(0,12), pady=0)
+        self.left_frame.grid_rowconfigure(0, weight=1)
+        self.left_frame.grid_columnconfigure(0, weight=1)
+        self.select_image_btn = ctk.CTkButton(self.left_frame, text="Görsel Seç", command=self.select_image, fg_color="#00bcd4", hover_color="#0097a7", font=("Segoe UI", 15, "bold"))
+        self.select_image_btn.pack(pady=(32, 16))
+        self.preview_label = ctk.CTkLabel(self.left_frame, text="Henüz görsel seçilmedi", width=350, height=350)
+        self.preview_label.pack(padx=16, pady=16)
+        # Sağ: Metin kutusu (daha büyük)
+        self.right_frame = ctk.CTkFrame(self.usage_inner_frame, corner_radius=12, fg_color=("#e0f7fa", "#263238"), border_width=2, border_color="#00bcd4")
+        self.right_frame.grid(row=0, column=1, sticky="nsew", padx=(12,0), pady=0)
+        self.right_frame.grid_rowconfigure(0, weight=1)
+        self.right_frame.grid_columnconfigure(0, weight=1)
+        self.result_text = ctk.CTkTextbox(self.right_frame, font=("Consolas", 14), border_width=2, border_color="#00bcd4")
+        self.result_text.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
+
+        # Ayarlar sekmesi
+        self.settings_frame = ctk.CTkFrame(self.content_frame, corner_radius=16)
+        self.settings_title = ctk.CTkLabel(self.settings_frame, text="OCR Ayarları", font=("Segoe UI", 18, "bold"), text_color="#00bcd4")
+        self.settings_title.pack(anchor="w", pady=(24, 16), padx=32)
+        # Tema switch (başlıksız, yanında yazı değişiyor)
+        self.theme_var = ctk.StringVar(value="dark")
+        self.theme_switch = ctk.CTkSwitch(self.settings_frame, text="Koyu Tema", variable=self.theme_var, onvalue="light", offvalue="dark", command=self.change_theme)
+        self.theme_switch.pack(anchor="w", padx=32, pady=(0, 10))
+        # Ne yaptığımı biliyorum checkboxu (PSM/OEM/dil ayarlarının hemen üstünde)
+        self.expert_var = tk.BooleanVar(value=False)
+        self.expert_checkbox = ctk.CTkCheckBox(self.settings_frame, text="Ne yaptığımı biliyorum", variable=self.expert_var, command=self.toggle_expert)
+        self.expert_checkbox.pack(anchor="w", padx=32, pady=(10, 6))
+        # PSM
+        self.psm_label = ctk.CTkLabel(self.settings_frame, text="PSM (Sayfa Segmentasyon Modu):", font=("Segoe UI", 13, "bold"))
+        self.psm_label.pack(anchor="w", padx=32, pady=(8, 0))
+        self.psm_var = ctk.StringVar(value="3")
+        self.psm_menu = ctk.CTkOptionMenu(self.settings_frame, values=[f"{k} - {v}" for k,v in PSM_OPTIONS.items()], variable=self.psm_var, command=None, state="disabled", width=260)
+        self.psm_menu.pack(anchor="w", padx=32, pady=2)
+        # OEM
+        self.oem_label = ctk.CTkLabel(self.settings_frame, text="OEM (Motor Modu):", font=("Segoe UI", 13, "bold"))
+        self.oem_label.pack(anchor="w", padx=32, pady=(8, 0))
+        self.oem_var = ctk.StringVar(value="3")
+        self.oem_menu = ctk.CTkOptionMenu(self.settings_frame, values=[f"{k} - {v}" for k,v in OEM_OPTIONS.items()], variable=self.oem_var, command=None, state="disabled", width=260)
+        self.oem_menu.pack(anchor="w", padx=32, pady=2)
+        # Dil (çoklu seçim)
+        self.lang_label = ctk.CTkLabel(self.settings_frame, text="OCR Dili (Çoklu Seçim):", font=("Segoe UI", 13, "bold"))
+        self.lang_label.pack(anchor="w", padx=32, pady=(8, 0))
+        self.lang_vars = {k: tk.BooleanVar(value=(k=="tur")) for k, _ in LANG_OPTIONS}
+        self.lang_checkboxes = []
+        for k, v in LANG_OPTIONS:
+            cb = ctk.CTkCheckBox(self.settings_frame, text=v, variable=self.lang_vars[k], onvalue=True, offvalue=False, state="disabled")
+            cb.pack(anchor="w", padx=48, pady=2)
+            self.lang_checkboxes.append(cb)
+        # Butonlar en alta alındı
+        self.settings_frame.pack_propagate(False)
+        self.settings_frame.update_idletasks()
+        self.settings_frame.configure(height=520)  # Yeterli yükseklik
+        # Kapatınca simgeye küçült checkboxu
+        self.minimize_on_close_var = tk.BooleanVar(value=False)
+        self.minimize_checkbox = ctk.CTkCheckBox(self.settings_frame, text="Kapatınca simgeye küçült", variable=self.minimize_on_close_var)
+        self.minimize_checkbox.pack(anchor="w", padx=32, pady=(8, 0))
+        # Butonlar en altta
+        btn_frame = ctk.CTkFrame(self.settings_frame, fg_color="transparent")
+        btn_frame.pack(side="bottom", anchor="e", fill="x", padx=32, pady=(18, 16))
+        self.save_settings_btn = ctk.CTkButton(btn_frame, text="Ayarları Kaydet", command=self.save_settings, fg_color="#00bcd4", hover_color="#0097a7", font=("Segoe UI", 14, "bold"))
+        self.save_settings_btn.pack(side="left", padx=(0, 12))
+        self.reset_btn = ctk.CTkButton(btn_frame, text="Ayarları Sıfırla", command=self.reset_settings, fg_color="#222", hover_color="#444", font=("Segoe UI", 13, "bold"))
+        self.reset_btn.pack(side="left")
+        # Pencereyi kapatma davranışını ayarla
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        # Yardım sekmesi (gizli frame)
+        self.help_frame = ctk.CTkFrame(self.content_frame, corner_radius=16)
+        self.help_label = ctk.CTkLabel(self.help_frame, text="Yardım / Kullanım Rehberi", font=("Segoe UI", 18, "bold"), text_color="#00bcd4")
+        self.help_label.pack(anchor="w", pady=(24, 16), padx=32)
+        self.help_text = ctk.CTkTextbox(self.help_frame, font=("Consolas", 13), height=400)
+        self.help_text.pack(fill="both", expand=True, padx=32, pady=16)
+        self.help_text.insert("1.0", """
+SnapText Kullanım Rehberi:
+
+1. Ekran Görüntüsü Alma:
+   - Ctrl+Shift+Y tuşlarına basın
+   - İstediğiniz alanı seçin
+   - Metin otomatik olarak kopyalanacaktır
+
+2. Görsel Seçme:
+   - 'Görsel Seç' butonuna tıklayın
+   - Bilgisayarınızdan bir görsel seçin
+   - Metin otomatik olarak kopyalanacaktır
+
+3. Ayarlar:
+   - Tema değiştirme
+   - OCR ayarları (uzman modu)
+   - Dil seçimi
+
+4. Kısayollar:
+   - Ctrl+Shift+Y: Ekran görüntüsü alma
+""")
+        self.help_text.configure(state="disabled")
+
+        # Başlangıçta kullanım sekmesi
+        self.show_usage()
+        self.load_settings()
+        # Global kısayol thread'i başlat
+        threading.Thread(target=self.listen_shortcut, daemon=True).start()
+
+    def select_image(self):
+        file_path = filedialog.askopenfilename(
+            filetypes=[
+                ("Görsel Dosyaları", "*.png *.jpg *.jpeg *.bmp *.gif"),
+                ("Tüm Dosyalar", "*.*")
+            ]
+        )
+        if file_path:
+            self.process_image(file_path)
+
+    def process_image(self, image_path):
+        try:
+            image = Image.open(image_path)
+            preview = image.copy()
+            preview.thumbnail((350, 350), Image.Resampling.LANCZOS)
+            ctk_img = CTkImage(light_image=preview, dark_image=preview, size=preview.size)
+            self.preview_label.configure(image=ctk_img, text="")
+            self.preview_label.image = ctk_img
+            # Görseli geçici PNG olarak kaydet ve OCR'a gönder
+            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+                image.save(tmp.name, format='PNG')
+                tmp_path = tmp.name
+            text = self.perform_ocr(Image.open(tmp_path))
+            self.result_text.delete("1.0", tk.END)
+            self.result_text.insert("1.0", text)
+            pyperclip.copy(text)
+            self.show_toast("Metin kopyalandı!")
+            os.remove(tmp_path)
+        except Exception as e:
+            self.preview_label.configure(image=None, text="Görsel yüklenemedi!")
+            self.result_text.delete("1.0", tk.END)
+            self.result_text.insert("1.0", f"Hata: {str(e)}")
+            log_error(e, func_name="process_image")
+
+    def perform_ocr(self, image):
+        try:
+            img = image.convert('L')
+            img = ImageEnhance.Contrast(img).enhance(2.0)
+            img = img.filter(ImageFilter.SHARPEN)
+            psm = self.psm_var.get().split(" - ")[0]
+            oem = self.oem_var.get().split(" - ")[0]
+            # Çoklu dil seçimi (her zaman string olarak iletilmeli)
+            langs = [k for k, var in self.lang_vars.items() if var.get()]
+            if not langs:
+                return "Uyarı: En az bir dil seçmelisiniz."
+            lang = "+".join(langs)
+            if not self.tesseract_exists():
+                raise RuntimeError("Tesseract OCR bulunamadı! Lütfen Tesseract'ı kurup PATH'e ekleyin.")
+            config = f'--psm {psm} --oem {oem} -l {lang}'
+            text = pytesseract.image_to_string(img, config=config)
+            if not text.strip():
+                return "Uyarı: Görselden metin çıkarılamadı. Farklı PSM/OEM/dil deneyin."
+            return text.strip()
+        except Exception as e:
+            log_error(e, func_name="perform_ocr")
+            return f"OCR Hatası: {str(e)}"
+
+    def tesseract_exists(self):
+        """Tesseract'ın varlığını ve dil dosyalarını kontrol et"""
+        if not os.path.exists(pytesseract.pytesseract.tesseract_cmd):
+            return False
+        
+        # Tesseract dizinini bul
+        tesseract_dir = os.path.dirname(pytesseract.pytesseract.tesseract_cmd)
+        tessdata_dir = os.path.join(tesseract_dir, 'tessdata')
+        
+        # Dil dosyalarını kontrol et
+        required_langs = ['tur.traineddata', 'eng.traineddata']
+        for lang in required_langs:
+            if not os.path.exists(os.path.join(tessdata_dir, lang)):
+                return False
+        
+        return True
+
+    def show_usage(self):
+        self.active_section.set("Kullanım")
+        self.update_sidebar_buttons()
+        self.settings_frame.pack_forget()
+        self.help_frame.pack_forget()
+        self.usage_frame.pack(fill="both", expand=True, padx=24, pady=24)
+
+    def show_settings(self):
+        self.active_section.set("Ayarlar")
+        self.update_sidebar_buttons()
+        self.usage_frame.pack_forget()
+        self.help_frame.pack_forget()
+        self.settings_frame.pack(fill="both", expand=True, padx=24, pady=24)
+
+    def change_theme(self):
+        ctk.set_appearance_mode(self.theme_var.get())
+        # Switch'in yanındaki yazıyı güncelle
+        if self.theme_var.get() == "light":
+            self.theme_switch.configure(text="Açık Tema")
+        else:
+            self.theme_switch.configure(text="Koyu Tema")
+
+    def update_psm_tooltip(self, value):
+        pass
+
+    def update_oem_tooltip(self, value):
+        pass
+
+    def save_settings(self):
+        settings = {
+            "theme": self.theme_var.get(),
+            "psm": self.psm_var.get(),
+            "oem": self.oem_var.get(),
+            "langs": [k for k, var in self.lang_vars.items() if var.get()]
+        }
+        try:
+            with open(SETTINGS_PATH, "w") as f:
+                json.dump(settings, f)
+            self.show_toast("Ayarlar kaydedildi!")
+        except Exception as e:
+            log_error(e, func_name="save_settings")
+
+    def load_settings(self):
+        try:
+            if os.path.exists(SETTINGS_PATH):
+                with open(SETTINGS_PATH, "r") as f:
+                    settings = json.load(f)
+                self.theme_var.set(settings.get("theme", "dark"))
+                self.psm_var.set(settings.get("psm", "3 - " + PSM_OPTIONS["3"]))
+                self.oem_var.set(settings.get("oem", "3 - " + OEM_OPTIONS["3"]))
+                # Çoklu dil yüklemesi (hem eski hem yeni formatı destekle)
+                langs = settings.get("langs")
+                if langs is None:
+                    # Eski format: tek string
+                    lang_str = settings.get("lang", "tur")
+                    langs = lang_str.split("+")
+                for k in self.lang_vars:
+                    self.lang_vars[k].set(k in langs)
+                self.change_theme()
+                self.update_psm_tooltip(self.psm_var.get())
+                self.update_oem_tooltip(self.oem_var.get())
+        except Exception as e:
+            log_error(e, func_name="load_settings")
+
+    def show_toast(self, message, duration=2000):
+        toast = tk.Toplevel()
+        toast.overrideredirect(True)
+        toast.attributes('-topmost', True)
+        toast.attributes('-alpha', 0.85)
+        # Yuvarlak köşe efekti için padding ve border
+        frame = tk.Frame(toast, bg='#232323', bd=0, highlightthickness=0)
+        frame.pack(padx=8, pady=8)
+        label = tk.Label(frame, text=message, bg='#232323', fg='#08e8de', font=("Segoe UI", 12, "bold"), padx=24, pady=12)
+        label.pack()
+        # Sağ üst köşe (biraz aşağıda)
+        toast.update_idletasks()
+        w, h = toast.winfo_width(), toast.winfo_height()
+        sw = toast.winfo_screenwidth()
+        x = sw - w - 40
+        y = 60
+        toast.geometry(f'+{x}+{y}')
+        toast.after(duration, toast.destroy)
+
+    def take_screenshot_and_ocr(self):
+        selector = OverlaySelector()
+        region = selector.get_selection()
+        if not region or region[2] == 0 or region[3] == 0:
+            return
+        time.sleep(0.2)  # Süreyi artır
+        screenshot = pyautogui.screenshot(region=region)
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+            screenshot.save(tmp.name)
+            tmp_path = tmp.name
+        try:
+            text = self.perform_ocr(Image.open(tmp_path))
+            if text and text.strip() and text.strip().lower() != 'metin bulunamadı.':
+                pyperclip.copy(text)
+                self.root.after(100, lambda: self.show_toast("Metin kopyalandı!"))  # Bildirimi geciktir
+            else:
+                self.root.after(100, lambda: self.show_toast("Metin bulunamadı!"))
+        except Exception as e:
+            self.root.after(100, lambda: self.show_toast(f"OCR Hatası: {str(e)}"))
+            log_error(e, func_name="take_screenshot_and_ocr")
+        finally:
+            os.remove(tmp_path)
+
+    def listen_shortcut(self):
+        keyboard.add_hotkey('ctrl+shift+y', self.take_screenshot_and_ocr)
+        keyboard.wait()
+
+    def toggle_expert(self):
+        state = "normal" if self.expert_var.get() else "disabled"
+        for widget in [self.psm_menu, self.oem_menu] + self.lang_checkboxes:
+            widget.configure(state=state)
+        if self.expert_var.get():
+            messagebox.showinfo("Uyarı", "Bu ayarlar okuma (OCR) sonuçlarını etkileyebilir, emin misiniz?")
+
+    def reset_settings(self):
+        if messagebox.askyesno("Ayarları Sıfırla", "Ayarları sıfırlamak istediğinize emin misiniz?"):
+            # Varsayılan ayarlara dön
+            self.theme_var.set("dark")
+            self.psm_var.set("3 - " + PSM_OPTIONS["3"])
+            self.oem_var.set("3 - " + OEM_OPTIONS["3"])
+            for k in self.lang_vars:
+                self.lang_vars[k].set(k == "tur")
+            self.expert_var.set(False)
+            self.toggle_expert()
+            self.minimize_on_close_var.set(False)
+            self.save_settings()
+
+    def on_close(self):
+        if self.minimize_on_close_var.get():
+            self.root.iconify()
+        else:
+            self.root.destroy()
+
+    def update_sidebar_buttons(self):
+        if self.active_section.get() == "Kullanım":
+            self.usage_btn.configure(fg_color="#0097a7", text_color="#fff")
+            self.settings_btn.configure(fg_color="#00bcd4", text_color="#fff")
+        else:
+            self.usage_btn.configure(fg_color="#00bcd4", text_color="#fff")
+            self.settings_btn.configure(fg_color="#0097a7", text_color="#fff")
+
+    def show_help_tab(self):
+        self.active_section.set("Yardım")
+        self.update_sidebar_buttons()
+        self.usage_frame.pack_forget()
+        self.settings_frame.pack_forget()
+        self.help_frame.pack(fill="both", expand=True, padx=24, pady=24)
+
+if __name__ == "__main__":
+    app = SnapTextApp()
+    app.root.mainloop() 
